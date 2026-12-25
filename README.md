@@ -32,7 +32,7 @@ Built as a portfolio piece targeting deep tech VC and corporate CVC roles — co
 When additional context is left blank, the app automatically researches the company (funding history, revenue, competitors, current status) before generating the memo — using live web search in Standard and Deep modes.
 
 ### Airtable Memo Cache
-Results are cached in Airtable for 8 weeks. On repeated queries the app returns the cached result instantly at zero cost. A Force Refresh checkbox bypasses the cache when fresh analysis is needed.
+Automatic research reuses a memo for up to eight weeks when the company, sector and research mode match. Force Refresh generates a fresh memo and updates the cache. Adding your own notes skips both cache reads and writes. The app ignores older, unversioned entries because they may contain personalized research.
 
 ### Sector-Specific Analysis
 Four deep tech verticals with tailored research frameworks:
@@ -109,6 +109,10 @@ python app.py
 # → http://localhost:5051
 ```
 
+### Running the tests
+
+Run `python -m unittest -v` with Python 3.11+ after installing the dependencies. The tests simulate Anthropic and Airtable locally and require no credentials.
+
 ### Deploy to Render
 
 1. Push repo to GitHub
@@ -159,6 +163,7 @@ Enter any deep tech company and select the appropriate sector:
 ```
 deep-tech-deal-memo-generator/
 ├── app.py               # Flask backend, Claude API, Airtable cache, SSE streaming
+├── test_app.py          # Job isolation and cache regression tests
 ├── templates/
 │   └── index.html       # Full frontend — single file, no build needed
 ├── requirements.txt
@@ -168,6 +173,12 @@ deep-tech-deal-memo-generator/
 ```
 
 ---
+
+## Job access
+
+`POST /run` returns a `job_id`. Use the same browser session and pass `?job_id=…` to `/stream` and `/status`. A busy server returns HTTP 409. Retry after the active analysis finishes. If a stream drops, the page checks the same job. After three failed status checks, retry with the same inputs in the same page to resume. Reloading the page clears the pending job ID.
+
+Run a single server process. It keeps the latest 32 jobs in memory and clears them on restart. Browser tabs sharing a session can access the same jobs.
 
 ## Security
 

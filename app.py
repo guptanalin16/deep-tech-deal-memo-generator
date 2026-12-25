@@ -1,31 +1,36 @@
-import os
-import sys
 import json
+import os
+import secrets
 import time
-import threading
-from datetime import datetime, timezone, timedelta
-from flask import Flask, render_template, request, jsonify, Response, stream_with_context
-from dotenv import load_dotenv
-import anthropic
+from datetime import datetime, timedelta, timezone
+from threading import Lock, Thread
 
-def clog(msg):
-    """Force-flush cache debug messages to Render logs."""
-    print(f"[CACHE] {msg}", flush=True)
-    sys.stdout.flush()
+import anthropic
+import requests as req
+from dotenv import load_dotenv
+from flask import Flask, Response, abort, jsonify, render_template, request, session
+from requests import RequestException
 
 load_dotenv()
 
 app = Flask(__name__)
+# Sessions and the in-memory jobs they own share the same process lifetime.
+app.secret_key = secrets.token_bytes(32)
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
 
 # ── Airtable cache ──────────────────────────────────────────────────────────
-import requests as req
 
+CACHE_VERSION    = 2
 CACHE_WEEKS      = 8
 AIRTABLE_BASE_ID = os.getenv("AIRTABLE_BASE_ID", "appPRlnlm12AP05TU")
 AIRTABLE_TOKEN   = os.getenv("AIRTABLE_API_TOKEN", "")
 AIRTABLE_TABLE   = "MemoCache"
 AIRTABLE_URL     = f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{AIRTABLE_TABLE}"
+
+
+def clog(msg):
+    print(f"[CACHE] {msg}", flush=True)
 
 
 def airtable_headers():
@@ -35,19 +40,23 @@ def airtable_headers():
     }
 
 
-def check_cache(company, sector):
+def check_cache(company, sector, research_mode):
     """Return (result_dict, saved_at_str) if valid cache found, else (None, None)."""
-    if not AIRTABLE_TOKEN:
-        clog("AIRTABLE_API_TOKEN not set — cache disabled")
-        return None, None
     try:
         cutoff = datetime.now(timezone.utc) - timedelta(weeks=CACHE_WEEKS)
-        company_norm = company.lower().strip()
-        sector_norm  = sector.lower().strip()
-
-        # Search Airtable for matching records
-        formula = f"AND(LOWER({{Company}})='{company_norm}', LOWER({{Sector}})='{sector_norm}')"
-        params  = {"filterByFormula": formula, "sort[0][field]": "Timestamp", "sort[0][direction]": "desc", "maxRecords": 1}
+        # Quote the values as string literals in Airtable's formula language.
+        company_name = json.dumps(company.lower(), ensure_ascii=False)
+        sector_name = json.dumps(sector.lower(), ensure_ascii=False)
+        formula = (
+            f"AND(LOWER({{Company}})={company_name}, LOWER({{Sector}})={sector_name}, "
+            f"{{ResearchMode}}={json.dumps(research_mode)})"
+        )
+        params = {
+            "filterByFormula": formula,
+            "sort[0][field]": "Timestamp",
+            "sort[0][direction]": "desc",
+            "maxRecords": 1,
+        }
         r = req.get(AIRTABLE_URL, headers=airtable_headers(), params=params, timeout=10)
         r.raise_for_status()
         records = r.json().get("records", [])
@@ -56,9 +65,16 @@ def check_cache(company, sector):
             clog(f"cache miss: {company} / {sector}")
             return None, None
 
-        fields  = records[0].get("fields", {})
-        ts_str  = fields.get("Timestamp", "")
-        ts      = datetime.fromisoformat(ts_str)
+        fields = records[0]["fields"]
+        if (
+            fields["Company"].lower() != company.lower()
+            or fields["Sector"].lower() != sector.lower()
+            or fields["ResearchMode"] != research_mode
+        ):
+            return None, None
+
+        ts_str = fields["Timestamp"]
+        ts = datetime.fromisoformat(ts_str)
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
 
@@ -66,22 +82,26 @@ def check_cache(company, sector):
             clog(f"cache expired: {company} / {sector} saved {ts_str}")
             return None, None
 
-        result   = json.loads(fields.get("ResultJSON", "{}"))
+        # Older rows can include memos generated from user-supplied notes.
+        cached = json.loads(fields["ResultJSON"])
+        if not isinstance(cached, dict) or cached.get("version") != CACHE_VERSION:
+            return None, None
+        result = cached["memo"]
+        if not isinstance(result, dict):
+            return None, None
         saved_at = ts.strftime("%B %d, %Y")
         clog(f"cache hit: {company} / {sector} saved {saved_at}")
         return result, saved_at
 
-    except Exception as e:
+    except (RequestException, ValueError, KeyError, TypeError, AttributeError) as e:
         clog(f"check_cache error: {e}")
         return None, None
 
 
 def save_cache(company, sector, research_mode, result_dict):
     """Save memo result to Airtable cache."""
-    if not AIRTABLE_TOKEN:
-        return
     try:
-        result_json = json.dumps(result_dict, separators=(',', ':'))
+        result_json = json.dumps({"version": CACHE_VERSION, "memo": result_dict}, separators=(",", ":"))
         payload = {
             "records": [{
                 "fields": {
@@ -96,25 +116,44 @@ def save_cache(company, sector, research_mode, result_dict):
         r = req.post(AIRTABLE_URL, headers=airtable_headers(), json=payload, timeout=15)
         r.raise_for_status()
         clog(f"saved: {company} / {sector} ({len(result_json)} chars)")
-    except Exception as e:
+        return True
+    except (RequestException, ValueError, TypeError) as e:
         clog(f"save_cache error: {e}")
-# ── End cache ────────────────────────────────────────────────────────────────
-
-state = {
-    "status": "idle",
-    "sections": {},
-    "log": [],
-    "risk_scores": {},
-    "recommendation": None,
-    "company": None,
-    "sector": None,
-}
-state_lock = threading.Lock()
+        return False
 
 
-def log(msg):
-    with state_lock:
-        state["log"].append({"ts": time.strftime("%H:%M:%S"), "msg": msg})
+# Keep recent results available for reconnects while bounding in-process history.
+MAX_JOBS = 32
+jobs = {}
+state_lock = Lock()
+
+
+class MemoJob:
+    def __init__(self, owner, company, sector):
+        self.owner = owner
+        self.state = {
+            "company": company,
+            "sector": sector,
+            "status": "running",
+            "log": [],
+            "sections": {},
+            "from_cache": False,
+        }
+
+    def log(self, message):
+        with state_lock:
+            self.state["log"].append({"ts": time.strftime("%H:%M:%S"), "msg": message})
+
+    def finish(self, memo, *, from_cache=False):
+        with state_lock:
+            self.state.update(
+                status="done",
+                sections=memo,
+                risk_scores=memo.get("risk_scores", {}),
+                recommendation=memo.get("recommendation", "Pass"),
+                composite_risk=memo.get("_composite_risk"),
+                from_cache=from_cache,
+            )
 
 
 SECTOR_CONTEXT = {
@@ -238,37 +277,23 @@ Return ONLY this JSON object. Be specific and concise — 1-2 sentences per fiel
 }}"""
 
 
-def run_memo(company, sector, extra_info="", research_mode="haiku", force_refresh=False):
-    with state_lock:
-        state.update({
-            "status": "running",
-            "sections": {},
-            "log": [],
-            "risk_scores": {},
-            "recommendation": None,
-            "company": company,
-            "sector": sector,
-            "from_cache": False,
-        })
-
+def run_memo(job, extra_info, research_mode, force_refresh):
+    company = job.state["company"]
+    sector = job.state["sector"]
+    log = job.log
+    # Auto-research populates extra_info later. Only the original input determines eligibility.
+    cacheable = not extra_info and bool(AIRTABLE_TOKEN)
     try:
-        # ── Cache check ──────────────────────────────────────────────────────
-        if not force_refresh and not extra_info:
+        if cacheable and force_refresh:
+            log("Force refresh — skipping cache, running fresh analysis...")
+        elif cacheable:
             log("Checking memo cache...")
-            cached_result, saved_at = check_cache(company, sector)
+            cached_result, saved_at = check_cache(company, sector, research_mode)
             if cached_result:
                 log(f"✓ Loaded from cache — saved {saved_at} (within {CACHE_WEEKS} weeks)")
-                with state_lock:
-                    state["sections"] = cached_result
-                    state["risk_scores"] = cached_result.get("risk_scores", {})
-                    state["recommendation"] = cached_result.get("recommendation", "Pass")
-                    state["composite_risk"] = cached_result.get("_composite_risk", None)
-                    state["status"] = "done"
-                    state["from_cache"] = True
+                job.finish(cached_result, from_cache=True)
                 return
-        elif force_refresh:
-            log("Force refresh — skipping cache, running fresh analysis...")
-        # ── End cache check ──────────────────────────────────────────────────
+
         log(f"Initiating deep tech analysis: {company} ({sector})")
 
         # Auto-research step — gather company context if none provided
@@ -344,7 +369,6 @@ Be specific with real numbers. Plain text, under 150 words."""
         else:
             log("Using provided context. Building sector analysis...")
 
-        time.sleep(0.3)
         prompt = build_memo_prompt(company, sector, extra_info)
         log("Running IC memo generation via Claude Haiku...")
 
@@ -456,28 +480,18 @@ Be specific with real numbers. Plain text, under 150 words."""
                 score = 3.0
             composite += score * w
 
-        with state_lock:
-            state["sections"] = memo
-            state["risk_scores"] = risk_scores
-            state["recommendation"] = memo.get("recommendation", "Monitor")
-            state["composite_risk"] = round(composite, 2)
-
+        memo["_composite_risk"] = round(composite, 2)
         log(f"Memo complete. Recommendation: {memo.get('recommendation', 'Monitor')}")
         log(f"Composite risk score: {round(composite, 2)}/5.0")
+        if cacheable:
+            saved = save_cache(company, sector, research_mode, memo)
+            log(f"✓ Result cached for {CACHE_WEEKS} weeks." if saved else "Could not cache the memo.")
+        job.finish(memo)
 
-        # Save to cache (store composite risk inside memo for retrieval)
-        memo["_composite_risk"] = round(composite, 2)
-        log("Saving to memo cache...")
-        save_cache(company, sector, research_mode, memo)
-        log("✓ Result cached for 8 weeks.")
-
+    except Exception:
+        app.logger.exception("Memo generation failed")
         with state_lock:
-            state["status"] = "done"
-
-    except Exception as e:
-        log(f"ERROR: {e}")
-        with state_lock:
-            state["status"] = "error"
+            job.state["status"] = "error"
 
 
 @app.route("/")
@@ -487,53 +501,96 @@ def index():
 
 @app.route("/run", methods=["POST"])
 def run():
-    data = request.json
-    company = data.get("company", "").strip()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="Expected a JSON object"), 400
+
+    company = data.get("company")
     sector = data.get("sector", "AI")
-    extra_info = data.get("extra_info", "").strip()
+    extra_info = data.get("extra_info", "")
     research_mode = data.get("research_mode", "haiku")
     force_refresh = data.get("force_refresh", False)
 
-    if not company:
-        return jsonify({"error": "Company name required"}), 400
+    if not isinstance(company, str) or not company.strip():
+        return jsonify(error="Company name required"), 400
+    if not isinstance(sector, str) or sector not in SECTOR_CONTEXT:
+        return jsonify(error="Unknown sector"), 400
+    if not isinstance(extra_info, str):
+        return jsonify(error="Additional context must be text"), 400
+    if research_mode not in ("haiku", "standard", "sonnet"):
+        return jsonify(error="Unknown research mode"), 400
+    if not isinstance(force_refresh, bool):
+        return jsonify(error="Force refresh must be a boolean"), 400
 
+    company = company.strip()
+    extra_info = extra_info.strip()
+
+    # Reserve the single worker slot before starting the background thread.
     with state_lock:
-        if state["status"] == "running":
-            return jsonify({"error": "Analysis already running"}), 409
+        if any(job.state["status"] == "running" for job in jobs.values()):
+            return jsonify(error="Analysis already running. Please try again shortly."), 409
+        owner = session.setdefault("owner", secrets.token_urlsafe())
+        job_id = secrets.token_urlsafe()
+        job = MemoJob(owner, company, sector)
+        jobs[job_id] = job
 
-    t = threading.Thread(target=run_memo, args=(company, sector, extra_info, research_mode, force_refresh), daemon=True)
-    t.start()
-    return jsonify({"ok": True})
+    try:
+        worker = Thread(
+            target=run_memo, args=(job, extra_info, research_mode, force_refresh), daemon=True
+        )
+        worker.start()
+    except RuntimeError:
+        with state_lock:
+            del jobs[job_id]
+        return jsonify(error="Could not start analysis. Please retry."), 503
+
+    # Evict the oldest completed job only after a successful start.
+    with state_lock:
+        if len(jobs) > MAX_JOBS:
+            del jobs[next(iter(jobs))]
+    return jsonify(ok=True, job_id=job_id)
+
+
+def owned_job():
+    with state_lock:
+        job = jobs.get(request.args.get("job_id"))
+    if job is None or job.owner != session.get("owner"):
+        abort(404)
+    return job
 
 
 @app.route("/status")
 def status():
+    job = owned_job()
     with state_lock:
-        return jsonify(dict(state))
+        response = jsonify(job.state)
+    response.cache_control.no_store = True
+    return response
 
 
 @app.route("/stream")
 def stream():
+    job = owned_job()
+
     def event_gen():
         last_log_idx = 0
         while True:
             with state_lock:
-                current = dict(state)
-                new_logs = current["log"][last_log_idx:]
-                last_log_idx = len(current["log"])
+                status = job.state["status"]
+                new_logs = job.state["log"][last_log_idx:]
+                last_log_idx += len(new_logs)
 
             for entry in new_logs:
-                yield f"data: {json.dumps({'type': 'log', 'ts': entry['ts'], 'msg': entry['msg']})}\n\n"
+                yield f"data: {json.dumps({'type': 'log', **entry})}\n\n"
 
-            yield f"data: {json.dumps({'type': 'state', 'status': current['status']})}\n\n"
-
-            if current["status"] in ("done", "error"):
-                yield f"data: {json.dumps({'type': 'complete', 'status': current['status']})}\n\n"
+            yield f"data: {json.dumps({'type': 'state', 'status': status})}\n\n"
+            if status in ("done", "error"):
+                yield f"data: {json.dumps({'type': 'complete', 'status': status})}\n\n"
                 break
 
             time.sleep(0.5)
 
-    return Response(stream_with_context(event_gen()), mimetype="text/event-stream")
+    return Response(event_gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-store"})
 
 
 if __name__ == "__main__":

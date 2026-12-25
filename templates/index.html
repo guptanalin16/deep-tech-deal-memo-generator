@@ -72,6 +72,7 @@ nav{display:flex;align-items:center;justify-content:space-between;padding:0 2rem
 .btn-run:disabled{opacity:.4;cursor:not-allowed}
 .mode-btn{padding:5px 14px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;border:1px solid var(--border-strong);color:var(--text-secondary);background:transparent;font-family:var(--font-display);transition:all .15s}
 .mode-btn:hover{border-color:var(--accent);color:var(--accent)}
+.mode-btn:disabled{opacity:.45;cursor:not-allowed}
 .mode-btn.active{background:var(--accent-dim);border-color:var(--accent);color:var(--accent)}
 
 /* MAIN LAYOUT */
@@ -268,9 +269,9 @@ footer a:hover{color:var(--accent)}
 </footer>
 
 <script>
-let eventSource = null;
-let pollInterval = null;
 let currentMode = 'haiku';
+let pendingJob = null;
+const notes = document.getElementById('extra_info');
 
 function setMode(mode) {
   currentMode = mode;
@@ -278,7 +279,13 @@ function setMode(mode) {
   document.getElementById('mode-standard').classList.toggle('active', mode === 'standard');
   document.getElementById('mode-sonnet').classList.toggle('active', mode === 'sonnet');
   const desc = document.getElementById('mode-desc');
-  if (mode === 'haiku') {
+  const hasNotes = Boolean(notes.value.trim());
+  document.querySelectorAll('.mode-btn, #force-refresh').forEach(control => {
+    control.disabled = hasNotes;
+  });
+  if (hasNotes) {
+    desc.textContent = 'Haiku uses your notes directly. Web research and caching are off.';
+  } else if (mode === 'haiku') {
     desc.textContent = 'Haiku · No web search · ~$0.02/run · Training data only';
   } else if (mode === 'standard') {
     desc.textContent = 'Haiku + Web Search · ~$0.03/run · Live data, lightweight research';
@@ -286,6 +293,9 @@ function setMode(mode) {
     desc.textContent = 'Sonnet + Web Search · Deep research · ~$0.08/run · Full live funding data & news';
   }
 }
+
+notes.addEventListener('input', () => setMode(currentMode));
+setMode(currentMode);
 
 // Pill sync with select
 document.querySelectorAll('.pill').forEach(pill => {
@@ -541,20 +551,58 @@ function makeCard(title, badge, bodyHtml) {
   return card;
 }
 
+function followJob(query) {
+  return new Promise(resolve => {
+    const stream = new EventSource('/stream?' + query);
+    stream.onmessage = event => {
+      const data = JSON.parse(event.data);
+      if (data.type === 'log') appendLog(data.ts, data.msg);
+      if (data.type === 'complete') {
+        stream.close();
+        resolve();
+      }
+    };
+    stream.onerror = () => {
+      stream.close();
+      appendLog('', 'Stream interrupted. Checking the existing analysis…');
+      resolve();
+    };
+  });
+}
+
+// A dropped stream can leave the server working. Only retry reads for an accepted job.
+async function readResult(query) {
+  let failures = 0;
+  while (true) {
+    try {
+      const response = await fetch('/status?' + query, {signal: AbortSignal.timeout(10000)});
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error();
+      const result = await response.json();
+      if (result.status !== 'running') return result;
+      failures = 0;
+    } catch {
+      failures++;
+      if (failures === 3) {
+        throw new Error('Connection lost. Retry with the same inputs to resume this analysis.');
+      }
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+}
+
 async function runAnalysis() {
   const company = document.getElementById('company').value.trim();
-  // Read sector from active pill (more reliable than dropdown)
-  const activePill = document.querySelector('.pill.active');
-  const sector = activePill ? activePill.dataset.sector : document.getElementById('sector').value;
-  console.log('Running with sector:', sector);
-  const extra = document.getElementById('extra_info').value.trim();
+  const sector = document.getElementById('sector').value;
+  const extra = notes.value.trim();
 
   if (!company) {
     alert('Please enter a company name.');
     return;
   }
 
-  document.getElementById('btn-run').disabled = true;
+  const button = document.getElementById('btn-run');
+  button.disabled = true;
   document.getElementById('memo-sections').innerHTML = '';
   document.getElementById('log-body').innerHTML = '';
 
@@ -564,34 +612,49 @@ async function runAnalysis() {
 
   // Update model label
   const modelLabel = document.getElementById('pipeline-model-label');
-  if (currentMode === 'sonnet') modelLabel.textContent = 'sonnet-4-6 + search';
+  if (extra) modelLabel.textContent = 'Haiku · provided context';
+  else if (currentMode === 'sonnet') modelLabel.textContent = 'sonnet-4-6 + search';
   else if (currentMode === 'standard') modelLabel.textContent = 'haiku-4-5 + search';
   else modelLabel.textContent = 'haiku-4-5';
 
   setDot('running');
 
-  const forceRefresh = document.getElementById('force-refresh').checked;
-
-  await fetch('/run', {
-    method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({company, sector, extra_info: extra, research_mode: currentMode, force_refresh: forceRefresh})
+  const body = JSON.stringify({
+    company, sector, extra_info: extra, research_mode: extra ? 'haiku' : currentMode,
+    force_refresh: !extra && document.getElementById('force-refresh').checked
   });
 
-  if (eventSource) eventSource.close();
-  eventSource = new EventSource('/stream');
-
-  eventSource.onmessage = e => {
-    const data = JSON.parse(e.data);
-    if (data.type === 'log') appendLog(data.ts, data.msg);
-    if (data.type === 'complete') {
-      eventSource.close();
-      setDot(data.status);
-      document.getElementById('btn-run').disabled = false;
-      // Fetch final state
-      fetch('/status').then(r=>r.json()).then(renderMemo);
+  try {
+    if (pendingJob?.body !== body) {
+      const response = await fetch('/run', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body
+      });
+      const job = await response.json().catch(() => ({}));
+      if (!response.ok || !job.job_id) {
+        throw new Error(job.error || 'Could not start analysis. Please retry.');
+      }
+      pendingJob = {body, query: new URLSearchParams({job_id: job.job_id})};
+      await followJob(pendingJob.query);
     }
-  };
+
+    const result = await readResult(pendingJob.query);
+    pendingJob = null;
+    if (!result) throw new Error('This memo is no longer available. Please retry.');
+    setDot(result.status);
+    if (result.status === 'done') {
+      if (result.from_cache) modelLabel.textContent = 'Cached · ' + modelLabel.textContent;
+      renderMemo(result);
+    } else {
+      appendLog('', 'Analysis failed. Please try again.');
+    }
+  } catch (error) {
+    setDot('error');
+    appendLog(new Date().toLocaleTimeString(), error.message);
+  } finally {
+    button.disabled = false;
+  }
 }
 </script>
 
